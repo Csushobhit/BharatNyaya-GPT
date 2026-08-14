@@ -9,7 +9,6 @@ from legal.domain.legal_models import (
 )
 from legal.ingestion.boundary import DocumentBoundaryDetector
 from legal.ingestion.inventory import (
-    BNSInventory,
     ConstitutionInventory,
     LegalStructureInventoryBuilder,
     StructureEntry,
@@ -21,9 +20,40 @@ class LegalStructureExtractor:
     """
     Extracts validated legal structure from substantive document text.
 
-    The extractor does not infer legal units from arbitrary numbered
-    lines. It validates candidate headings against the canonical
-    structural inventory extracted from the document's own contents.
+    BNS and Constitution are intentionally handled through separate
+    extraction paths because their document grammars are different.
+
+    BNS:
+        Chapter -> Section
+
+    Constitution:
+        Part -> Chapter -> Article
+        plus separate Preamble, Schedule and Appendix units.
+
+    IMPORTANT:
+    The BNS extraction path is intentionally kept unchanged.
+
+    Constitution extraction is expectation-driven:
+        the canonical inventory determines which Article can occur next.
+
+    This is necessary because the Constitution PDF contains OCR/text
+    extraction artifacts such as:
+
+        2[21A.
+        731D.
+        132A.
+        4268A.
+        3359A.
+
+    The extractor therefore does NOT parse arbitrary numbers and then
+    decide whether they are Articles.
+
+    Instead, it asks:
+
+        "What canonical Article am I expecting next?"
+
+    and checks whether the current line represents that exact Article,
+    allowing only known PDF prefix/bracket/spacing artifacts.
     """
 
     _SCHEDULE_NAMES = {
@@ -40,6 +70,20 @@ class LegalStructureExtractor:
         "ELEVENTH": "11",
         "TWELFTH": "12",
     }
+
+    _CONSTITUTION_FOOTNOTE_PREFIXES = (
+        "INS.",
+        "INS BY",
+        "SUBS.",
+        "SUBS BY",
+        "REP.",
+        "REP BY",
+        "OMITTED BY",
+        "THE WORDS",
+        "CERTAIN WORDS",
+        "ARTS.",
+        "ART.",
+    )
 
     def __init__(self) -> None:
         self._boundary_detector = DocumentBoundaryDetector()
@@ -68,9 +112,12 @@ class LegalStructureExtractor:
             f"Unsupported document type: {document.document_type}"
         )
 
-    # ------------------------------------------------------------------
+    # ==================================================================
     # BNS
-    # ------------------------------------------------------------------
+    #
+    # IMPORTANT:
+    # This path is intentionally unchanged.
+    # ==================================================================
 
     def _extract_bns(
         self,
@@ -199,14 +246,14 @@ class LegalStructureExtractor:
 
         return units
 
-    # ------------------------------------------------------------------
-    # Constitution
-    # ------------------------------------------------------------------
+    # ==================================================================
+    # CONSTITUTION
+    # ==================================================================
 
     def _extract_constitution(
-            self,
-            document: LegalDocument,
-            raw_document: RawDocument,
+        self,
+        document: LegalDocument,
+        raw_document: RawDocument,
     ) -> list[LegalUnit]:
         start_page = self._boundary_detector.find_start_page(
             raw_document,
@@ -228,16 +275,21 @@ class LegalStructureExtractor:
 
         units: list[LegalUnit] = []
 
-        # --------------------------------------------------------------
-        # Current legal hierarchy
-        # --------------------------------------------------------------
+        article_order = list(
+            inventory.articles.keys()
+        )
+
+        article_index = {
+            article_id: index
+            for index, article_id in enumerate(
+                article_order
+            )
+        }
+
+        next_article_index = 0
 
         current_part: str | None = None
         current_chapter: str | None = None
-
-        # --------------------------------------------------------------
-        # Current article
-        # --------------------------------------------------------------
 
         current_article: str | None = None
         current_article_entry: StructureEntry | None = None
@@ -245,59 +297,16 @@ class LegalStructureExtractor:
         current_article_start: int | None = None
         current_article_end: int | None = None
 
-        # --------------------------------------------------------------
-        # Inventory ordering
-        #
-        # This is important because the Constitution contains many
-        # numbered references inside article text. We only accept an
-        # article candidate if it occurs after the previous structural
-        # article in the canonical inventory.
-        # --------------------------------------------------------------
-
-        article_order = list(inventory.articles.keys())
-
-        article_index = {
-            article_id: index
-            for index, article_id in enumerate(article_order)
-        }
-
-        last_article_index = -1
-
-        # --------------------------------------------------------------
-        # Pending article number
-        #
-        # Handles PDF layouts such as:
-        #
-        #     330.
-        #     Reservation of seats...
-        #
-        # instead of:
-        #
-        #     330. Reservation of seats...
-        # --------------------------------------------------------------
-
         pending_article_number: str | None = None
         pending_article_omitted = False
         pending_article_start: int | None = None
 
-        # --------------------------------------------------------------
-        # Document region
-        # --------------------------------------------------------------
-
-        current_region: str = "preamble"
-
-        # --------------------------------------------------------------
-        # Schedule
-        # --------------------------------------------------------------
+        current_region = "preamble"
 
         current_schedule: str | None = None
         current_schedule_text: list[str] = []
         current_schedule_start: int | None = None
         current_schedule_end: int | None = None
-
-        # --------------------------------------------------------------
-        # Appendix
-        # --------------------------------------------------------------
 
         current_appendix: str | None = None
         current_appendix_text: list[str] = []
@@ -305,7 +314,7 @@ class LegalStructureExtractor:
         current_appendix_end: int | None = None
 
         # ==============================================================
-        # Main document scan
+        # Main scan
         # ==============================================================
 
         for page in pages:
@@ -313,24 +322,40 @@ class LegalStructureExtractor:
 
             for line in lines:
 
-                # ------------------------------------------------------
+                # ======================================================
                 # PART
-                # ------------------------------------------------------
+                # ======================================================
 
-                part_match = self._match_constitution_part(line)
+                part_match = self._match_constitution_part(
+                    line
+                )
 
                 if part_match:
-                    # Finalize previous article before changing Part.
-                    if current_article is not None:
-                        units.append(
-                            self._build_constitution_article(
-                                document=document,
-                                article=current_article,
-                                entry=current_article_entry,
-                                text=current_article_text,
-                                page_start=current_article_start,
-                                page_end=current_article_end,
-                            )
+                    # --------------------------------------------------
+                    # A Part boundary can occur immediately after an
+                    # omitted Article that has no physical heading.
+                    #
+                    # Example:
+                    #
+                    #     237
+                    #     [PART VII.—Omitted]
+                    #     [238. Omitted.]
+                    #     PART VIII
+                    #
+                    # The inventory knows that 238 exists and is
+                    # omitted, so finalize it structurally before
+                    # switching Parts.
+                    # --------------------------------------------------
+
+                    if part_match:
+                        self._flush_current_article(
+                            units=units,
+                            document=document,
+                            current_article=current_article,
+                            current_article_entry=current_article_entry,
+                            current_article_text=current_article_text,
+                            current_article_start=current_article_start,
+                            current_article_end=current_article_end,
                         )
 
                         current_article = None
@@ -339,8 +364,22 @@ class LegalStructureExtractor:
                         current_article_start = None
                         current_article_end = None
 
-                    # A pending article number cannot cross a Part
-                    # boundary.
+                        next_article_index = (
+                            self._advance_missing_omitted_articles(
+                                units=units,
+                                document=document,
+                                inventory=inventory,
+                                article_order=article_order,
+                                next_article_index=next_article_index,
+                                page_number=page.pdf_page_number,
+                            )
+                        )
+                    current_article = None
+                    current_article_entry = None
+                    current_article_text = []
+                    current_article_start = None
+                    current_article_end = None
+
                     pending_article_number = None
                     pending_article_omitted = False
                     pending_article_start = None
@@ -351,35 +390,51 @@ class LegalStructureExtractor:
 
                     continue
 
-                # ------------------------------------------------------
+                # ======================================================
                 # CHAPTER
-                # ------------------------------------------------------
+                # ======================================================
 
-                chapter_match = self._match_constitution_chapter(line)
+                chapter_match = self._match_constitution_chapter(
+                    line
+                )
 
                 if chapter_match:
                     current_chapter = chapter_match
                     continue
 
-                # ------------------------------------------------------
+                # ======================================================
                 # SCHEDULE
-                # ------------------------------------------------------
+                # ======================================================
 
-                schedule_match = self._match_schedule_heading(line)
+                schedule_match = self._match_schedule_heading(
+                    line
+                )
 
                 if schedule_match:
 
-                    # Finalize current article.
-                    if current_article is not None:
-                        units.append(
-                            self._build_constitution_article(
-                                document=document,
-                                article=current_article,
-                                entry=current_article_entry,
-                                text=current_article_text,
-                                page_start=current_article_start,
-                                page_end=current_article_end,
-                            )
+                    next_article_index = (
+                        self._advance_missing_omitted_articles(
+                            units=units,
+                            document=document,
+                            inventory=inventory,
+                            article_order=article_order,
+                            next_article_index=next_article_index,
+                            page_number=page.pdf_page_number,
+                        )
+                    )
+
+                    if (
+                        next_article_index
+                        >= len(article_order)
+                    ):
+                        self._flush_current_article(
+                            units=units,
+                            document=document,
+                            current_article=current_article,
+                            current_article_entry=current_article_entry,
+                            current_article_text=current_article_text,
+                            current_article_start=current_article_start,
+                            current_article_end=current_article_end,
                         )
 
                         current_article = None
@@ -388,63 +443,65 @@ class LegalStructureExtractor:
                         current_article_start = None
                         current_article_end = None
 
-                    # Finalize previous schedule.
-                    if current_schedule is not None:
-                        units.append(
-                            self._build_schedule_unit(
-                                document=document,
-                                schedule=current_schedule,
-                                text=current_schedule_text,
-                                page_start=current_schedule_start,
-                                page_end=current_schedule_end,
+                        if current_schedule is not None:
+                            units.append(
+                                self._build_schedule_unit(
+                                    document=document,
+                                    schedule=current_schedule,
+                                    text=current_schedule_text,
+                                    page_start=current_schedule_start,
+                                    page_end=current_schedule_end,
+                                )
                             )
+
+                        current_region = "schedule"
+
+                        current_schedule = schedule_match
+                        current_schedule_text = []
+                        current_schedule_start = (
+                            page.pdf_page_number
+                        )
+                        current_schedule_end = (
+                            page.pdf_page_number
                         )
 
-                    pending_article_number = None
-                    pending_article_omitted = False
-                    pending_article_start = None
+                        pending_article_number = None
+                        pending_article_omitted = False
+                        pending_article_start = None
 
-                    current_region = "schedule"
+                        continue
 
-                    current_schedule = schedule_match
-                    current_schedule_text = []
-                    current_schedule_start = (
-                        page.pdf_page_number
-                    )
-                    current_schedule_end = (
-                        page.pdf_page_number
-                    )
-
-                    continue
-
-                # ------------------------------------------------------
+                # ======================================================
                 # APPENDIX
-                # ------------------------------------------------------
+                # ======================================================
 
-                appendix_match = self._match_appendix_heading(line)
+                appendix_match = self._match_appendix_heading(
+                    line
+                )
 
-                if appendix_match:
+                if (
+                    appendix_match
+                    and current_region in {
+                        "schedule",
+                        "appendix",
+                    }
+                ):
+                    self._flush_current_article(
+                        units=units,
+                        document=document,
+                        current_article=current_article,
+                        current_article_entry=current_article_entry,
+                        current_article_text=current_article_text,
+                        current_article_start=current_article_start,
+                        current_article_end=current_article_end,
+                    )
 
-                    # Finalize current article.
-                    if current_article is not None:
-                        units.append(
-                            self._build_constitution_article(
-                                document=document,
-                                article=current_article,
-                                entry=current_article_entry,
-                                text=current_article_text,
-                                page_start=current_article_start,
-                                page_end=current_article_end,
-                            )
-                        )
+                    current_article = None
+                    current_article_entry = None
+                    current_article_text = []
+                    current_article_start = None
+                    current_article_end = None
 
-                        current_article = None
-                        current_article_entry = None
-                        current_article_text = []
-                        current_article_start = None
-                        current_article_end = None
-
-                    # Finalize current schedule.
                     if current_schedule is not None:
                         units.append(
                             self._build_schedule_unit(
@@ -461,7 +518,6 @@ class LegalStructureExtractor:
                         current_schedule_start = None
                         current_schedule_end = None
 
-                    # Finalize previous appendix.
                     if current_appendix is not None:
                         units.append(
                             self._build_appendix_unit(
@@ -472,10 +528,6 @@ class LegalStructureExtractor:
                                 page_end=current_appendix_end,
                             )
                         )
-
-                    pending_article_number = None
-                    pending_article_omitted = False
-                    pending_article_start = None
 
                     current_region = "appendix"
 
@@ -488,18 +540,22 @@ class LegalStructureExtractor:
                         page.pdf_page_number
                     )
 
+                    pending_article_number = None
+                    pending_article_omitted = False
+                    pending_article_start = None
+
                     continue
 
-                # ------------------------------------------------------
+                # ======================================================
                 # PREAMBLE
-                # ------------------------------------------------------
+                # ======================================================
 
                 if current_region == "preamble":
                     continue
 
-                # ------------------------------------------------------
+                # ======================================================
                 # SCHEDULE BODY
-                # ------------------------------------------------------
+                # ======================================================
 
                 if current_region == "schedule":
                     current_schedule_text.append(line)
@@ -508,9 +564,9 @@ class LegalStructureExtractor:
                     )
                     continue
 
-                # ------------------------------------------------------
+                # ======================================================
                 # APPENDIX BODY
-                # ------------------------------------------------------
+                # ======================================================
 
                 if current_region == "appendix":
                     current_appendix_text.append(line)
@@ -520,82 +576,103 @@ class LegalStructureExtractor:
                     continue
 
                 # ======================================================
-                # ARTICLE DETECTION
-                # ======================================================
-
-                # ------------------------------------------------------
-                # CASE 1
+                # EXPECTED ARTICLE
                 #
-                # Article number and heading occur on the same line.
+                # Constitution extraction is driven by the canonical
+                # inventory order.
+                #
+                # IMPORTANT:
+                #
+                # An Article marked "omitted" may have:
+                #
+                #   1. A physical Article heading in the PDF, OR
+                #   2. NO physical heading at all.
                 #
                 # Example:
                 #
-                # 1. Name and territory of the Union.
+                #     231. ...
+                #     [232. ...]       <- canonical but omitted
+                #     233. ...
                 #
-                # Also handles omitted notation:
+                # In case (2), when the next physical line matches the
+                # following canonical Article, we create an inventory-
+                # backed placeholder for the omitted Article and then
+                # process the SAME line again as the next Article.
                 #
-                # [31. Compulsory acquisition...
-                # ------------------------------------------------------
+                # This preserves strict canonical ordering without
+                # allowing arbitrary Article-number jumps.
+                # ======================================================
 
-                article_match = (
-                    self._match_constitution_article(line)
-                )
+                while (
+                    next_article_index
+                    < len(article_order)
+                ):
+                    expected_article = article_order[
+                        next_article_index
+                    ]
 
-                if article_match:
-                    article_number, heading, omitted = (
-                        article_match
+                    expected_entry = inventory.articles.get(
+                        expected_article
                     )
 
-                    entry = inventory.articles.get(
-                        article_number
+                    expected_match = (
+                        self._match_expected_constitution_article(
+                            line,
+                            expected_article,
+                        )
                     )
 
-                    candidate_index = article_index.get(
-                        article_number
-                    )
+                    # --------------------------------------------------
+                    # Case 1:
+                    # The expected Article physically exists.
+                    # --------------------------------------------------
 
-                    valid_candidate = (
-                            entry is not None
-                            and candidate_index is not None
-                            and candidate_index > last_article_index
-                    )
+                    if expected_match is not None:
 
-                    if valid_candidate:
-
-                        heading_valid = (
-                                not heading
-                                or not entry.title
-                                or self._heading_matches(
+                        (
                             heading,
-                            entry.title,
-                        )
-                        )
-                        if heading_valid:
+                            omitted_marker,
+                        ) = expected_match
 
-                            # Finalize previous article.
-                            if current_article is not None:
-                                units.append(
-                                    self._build_constitution_article(
-                                        document=document,
-                                        article=current_article,
-                                        entry=current_article_entry,
-                                        text=current_article_text,
-                                        page_start=current_article_start,
-                                        page_end=current_article_end,
-                                    )
+                        if expected_entry is not None:
+
+                            if (
+                                heading
+                                and self._looks_like_constitution_footnote(
+                                    heading
                                 )
+                            ):
+                                if current_article is not None:
+                                    current_article_text.append(
+                                        line
+                                    )
+                                    current_article_end = (
+                                        page.pdf_page_number
+                                    )
 
-                            current_article = article_number
-                            current_article_entry = entry
+                                break
+
+                            self._flush_current_article(
+                                units=units,
+                                document=document,
+                                current_article=current_article,
+                                current_article_entry=current_article_entry,
+                                current_article_text=current_article_text,
+                                current_article_start=current_article_start,
+                                current_article_end=current_article_end,
+                            )
+
+                            current_article = expected_article
+                            current_article_entry = expected_entry
 
                             current_part = (
-                                    entry.parent
-                                    or current_part
+                                expected_entry.parent
+                                or current_part
                             )
 
                             current_chapter = (
-                                    entry.secondary_parent
-                                    or current_chapter
+                                expected_entry.secondary_parent
+                                or current_chapter
                             )
 
                             current_article_text = []
@@ -608,58 +685,103 @@ class LegalStructureExtractor:
                                 page.pdf_page_number
                             )
 
-                            last_article_index = (
-                                candidate_index
+                            next_article_index += 1
+
+                            pending_article_number = None
+                            pending_article_omitted = False
+                            pending_article_start = None
+
+                            break
+
+                    # --------------------------------------------------
+                    # Case 2:
+                    #
+                    # Expected Article is explicitly omitted, but the
+                    # current physical line is actually the NEXT
+                    # canonical Article.
+                    #
+                    # Example:
+                    #
+                    # expected = 232
+                    # line     = "233. Appointment of district judges."
+                    #
+                    # Therefore:
+                    #
+                    #   create 232 placeholder
+                    #   advance expected -> 233
+                    #   DO NOT discard the current line
+                    #   loop again and process it as 233
+                    # --------------------------------------------------
+
+                    if (
+                        expected_entry is not None
+                        and expected_entry.status == "omitted"
+                        and next_article_index + 1
+                        < len(article_order)
+                    ):
+                        next_expected_article = article_order[
+                            next_article_index + 1
+                        ]
+
+                        next_expected_match = (
+                            self._match_expected_constitution_article(
+                                line,
+                                next_expected_article,
+                            )
+                        )
+
+                        if next_expected_match is not None:
+                            units.append(
+                                self._build_missing_omitted_article(
+                                    document=document,
+                                    article=expected_article,
+                                    entry=expected_entry,
+                                    page_number=page.pdf_page_number,
+                                )
                             )
 
+                            next_article_index += 1
+
+                            # IMPORTANT:
+                            # Do not consume the current line.
+                            # The while-loop now processes the same
+                            # line against the next canonical Article.
                             continue
 
-                # ------------------------------------------------------
-                # CASE 2
-                #
-                # Article number is alone on the line.
+                    break
+                # ======================================================
+                # NUMBER-ONLY ARTICLE
                 #
                 # Example:
                 #
-                # 330.
+                #     330.
                 #
-                # followed by:
-                #
-                # Reservation of seats...
-                # ------------------------------------------------------
+                # followed by heading on next line.
+                # ======================================================
 
-                number_only_match = (
-                    self._match_constitution_article_number(
-                        line
-                    )
-                )
+                if (
+                    next_article_index
+                    < len(article_order)
+                ):
+                    expected_article = article_order[
+                        next_article_index
+                    ]
 
-                if number_only_match:
-
-                    article_number, omitted = (
-                        number_only_match
-                    )
-
-                    entry = inventory.articles.get(
-                        article_number
+                    number_only = (
+                        self._match_expected_constitution_article_number(
+                            line,
+                            expected_article,
+                        )
                     )
 
-                    candidate_index = article_index.get(
-                        article_number
-                    )
-
-                    valid_candidate = (
-                            entry is not None
-                            and candidate_index is not None
-                            and candidate_index > last_article_index
-                    )
-
-                    if valid_candidate:
+                    if number_only is not None:
                         pending_article_number = (
-                            article_number
+                            expected_article
                         )
 
-                        pending_article_omitted = omitted
+                        pending_article_omitted = (
+                            number_only
+                        )
 
                         pending_article_start = (
                             page.pdf_page_number
@@ -667,12 +789,9 @@ class LegalStructureExtractor:
 
                         continue
 
-                # ------------------------------------------------------
-                # CASE 3
-                #
-                # Previous line contained only an article number.
-                # This line should contain its heading.
-                # ------------------------------------------------------
+                # ======================================================
+                # PENDING ARTICLE HEADING
+                # ======================================================
 
                 if pending_article_number is not None:
 
@@ -686,57 +805,47 @@ class LegalStructureExtractor:
 
                     if entry is not None:
 
-                        heading_valid = (
-                                not line
-                                or not entry.title
-                                or self._heading_matches(
-                            line,
-                            entry.title,
-                        )
-                        )
+                        if not self._looks_like_constitution_footnote(
+                            line
+                        ):
+                            self._flush_current_article(
+                                units=units,
+                                document=document,
+                                current_article=current_article,
+                                current_article_entry=current_article_entry,
+                                current_article_text=current_article_text,
+                                current_article_start=current_article_start,
+                                current_article_end=current_article_end,
+                            )
 
-                        if heading_valid:
+                            current_article = (
+                                pending_number
+                            )
 
-                            # Finalize previous article.
-                            if current_article is not None:
-                                units.append(
-                                    self._build_constitution_article(
-                                        document=document,
-                                        article=current_article,
-                                        entry=current_article_entry,
-                                        text=current_article_text,
-                                        page_start=current_article_start,
-                                        page_end=current_article_end,
-                                    )
-                                )
-
-                            current_article = pending_number
                             current_article_entry = entry
 
                             current_part = (
-                                    entry.parent
-                                    or current_part
+                                entry.parent
+                                or current_part
                             )
 
                             current_chapter = (
-                                    entry.secondary_parent
-                                    or current_chapter
+                                entry.secondary_parent
+                                or current_chapter
                             )
 
                             current_article_text = []
 
                             current_article_start = (
-                                    pending_article_start
-                                    or page.pdf_page_number
+                                pending_article_start
+                                or page.pdf_page_number
                             )
 
                             current_article_end = (
                                 page.pdf_page_number
                             )
 
-                            last_article_index = (
-                                article_index[pending_number]
-                            )
+                            next_article_index += 1
 
                             pending_article_number = None
                             pending_article_omitted = False
@@ -744,13 +853,10 @@ class LegalStructureExtractor:
 
                             continue
 
-                    # The pending number was not actually an article
-                    # heading. Preserve it as ordinary article text.
                     if current_article is not None:
                         current_article_text.append(
                             f"{pending_number}."
                         )
-
                         current_article_end = (
                             page.pdf_page_number
                         )
@@ -759,21 +865,33 @@ class LegalStructureExtractor:
                     pending_article_omitted = False
                     pending_article_start = None
 
-                # ------------------------------------------------------
+                # ======================================================
                 # NORMAL ARTICLE BODY
-                # ------------------------------------------------------
+                # ======================================================
 
                 if current_article is not None:
                     current_article_text.append(line)
-                    current_article_end = (
-                        page.pdf_page_number
-                    )
+                    current_article_end = page.pdf_page_number
 
         # ==============================================================
-        # End-of-document finalization
+        # END OF DOCUMENT
         # ==============================================================
 
-        # If a number was pending at EOF, preserve it.
+        next_article_index = (
+            self._advance_missing_omitted_articles(
+                units=units,
+                document=document,
+                inventory=inventory,
+                article_order=article_order,
+                next_article_index=next_article_index,
+                page_number=(
+                    pages[-1].pdf_page_number
+                    if pages
+                    else start_page
+                ),
+            )
+        )
+
         if pending_article_number is not None:
             if current_article is not None:
                 current_article_text.append(
@@ -781,33 +899,23 @@ class LegalStructureExtractor:
                 )
 
                 current_article_end = (
-                        pending_article_start
-                        or current_article_end
+                    pending_article_start
+                    or current_article_end
                 )
 
             pending_article_number = None
             pending_article_omitted = False
             pending_article_start = None
 
-        # --------------------------------------------------------------
-        # Final article
-        # --------------------------------------------------------------
-
-        if current_article is not None:
-            units.append(
-                self._build_constitution_article(
-                    document=document,
-                    article=current_article,
-                    entry=current_article_entry,
-                    text=current_article_text,
-                    page_start=current_article_start,
-                    page_end=current_article_end,
-                )
-            )
-
-        # --------------------------------------------------------------
-        # Final schedule
-        # --------------------------------------------------------------
+        self._flush_current_article(
+            units=units,
+            document=document,
+            current_article=current_article,
+            current_article_entry=current_article_entry,
+            current_article_text=current_article_text,
+            current_article_start=current_article_start,
+            current_article_end=current_article_end,
+        )
 
         if current_schedule is not None:
             units.append(
@@ -820,10 +928,6 @@ class LegalStructureExtractor:
                 )
             )
 
-        # --------------------------------------------------------------
-        # Final appendix
-        # --------------------------------------------------------------
-
         if current_appendix is not None:
             units.append(
                 self._build_appendix_unit(
@@ -834,10 +938,6 @@ class LegalStructureExtractor:
                     page_end=current_appendix_end,
                 )
             )
-
-        # --------------------------------------------------------------
-        # Preamble
-        # --------------------------------------------------------------
 
         preamble = self._build_preamble_unit(
             document=document,
@@ -851,9 +951,9 @@ class LegalStructureExtractor:
 
         return units
 
-    # ------------------------------------------------------------------
-    # BNS helpers
-    # ------------------------------------------------------------------
+    # ==================================================================
+    # BNS HELPERS
+    # ==================================================================
 
     @staticmethod
     def _build_bns_unit(
@@ -893,9 +993,9 @@ class LegalStructureExtractor:
             },
         )
 
-    # ------------------------------------------------------------------
-    # Constitution helpers
-    # ------------------------------------------------------------------
+    # ==================================================================
+    # CONSTITUTION HELPERS
+    # ==================================================================
 
     @staticmethod
     def _build_constitution_article(
@@ -943,6 +1043,41 @@ class LegalStructureExtractor:
             pdf_page_start=page_start or 0,
             pdf_page_end=page_end or page_start or 0,
             metadata=metadata,
+        )
+
+    @staticmethod
+    def _build_missing_omitted_article(
+        document: LegalDocument,
+        article: str,
+        entry: StructureEntry,
+        page_number: int,
+    ) -> LegalUnit:
+        """
+        Structural placeholder for an Article that is canonical and
+        explicitly marked omitted but has no physical Article heading
+        in the PDF body.
+        """
+
+        return LegalUnit(
+            unit_id=(
+                f"{document.document_id}"
+                f"_article_{article}"
+            ),
+            document_id=document.document_id,
+            title=entry.title or "Omitted.",
+            text="",
+            hierarchy=LegalHierarchy(
+                part=entry.parent,
+                chapter=entry.secondary_parent,
+                article=article,
+            ),
+            pdf_page_start=page_number,
+            pdf_page_end=page_number,
+            metadata={
+                "unit_type": "article",
+                "status": "omitted",
+                "physical_text_present": "false",
+            },
         )
 
     @staticmethod
@@ -1021,7 +1156,9 @@ class LegalStructureExtractor:
                     if LegalStructureExtractor._match_constitution_part(
                         line
                     ):
-                        text = "\n".join(text_lines).strip()
+                        text = "\n".join(
+                            text_lines
+                        ).strip()
 
                         if not text:
                             return None
@@ -1036,7 +1173,10 @@ class LegalStructureExtractor:
                             text=text,
                             hierarchy=LegalHierarchy(),
                             pdf_page_start=start_page,
-                            pdf_page_end=end_page or start_page,
+                            pdf_page_end=(
+                                end_page
+                                or start_page
+                            ),
                             metadata={
                                 "unit_type": "preamble",
                                 "status": "active",
@@ -1066,12 +1206,614 @@ class LegalStructureExtractor:
             },
         )
 
-    # ------------------------------------------------------------------
-    # Matching helpers
-    # ------------------------------------------------------------------
+    # ==================================================================
+    # CONSTITUTION ARTICLE EXPECTATION MATCHERS
+    # ==================================================================
+
+    @classmethod
+    def _match_expected_constitution_article(
+            cls,
+            line: str,
+            expected_article: str,
+    ) -> tuple[str, bool] | None:
+        """
+        Match ONLY the canonical Article that is expected next.
+
+        The Constitution PDF contains several formatting variants of
+        Article headings. Examples include:
+
+            21A.
+            [21A.
+            2[21A.
+            1[330A.
+            731D.          -> Article 31D
+            4268A.         -> Article 268A
+            243-I.
+            243I.          -> Article 243-I
+            243-O.
+            243O.          -> Article 243-O
+
+        The parser is expectation-driven: it never extracts an arbitrary
+        Article number from the line. The canonical Article expected by
+        the inventory must be present.
+
+        For canonical hyphenated suffixes such as:
+
+            243-I
+            243-O
+            371-I
+            371J
+
+        the physical PDF is allowed to omit the hyphen where necessary.
+        """
+
+        expected = expected_article.upper()
+
+        numeric_part, suffix = cls._split_article_id(
+            expected
+        )
+
+        escaped_numeric = re.escape(
+            numeric_part
+        )
+
+        escaped_suffix = re.escape(
+            suffix
+        )
+
+
+        # ==============================================================
+        # 1. Normal / bracketed / prefixed representation
+        #
+        # Examples:
+        #
+        #   21A.
+        #   [21A.
+        #   2[21A.
+        #   1[330A.
+        #   243-I.
+        #
+        # ==============================================================
+        normal_pattern = (
+                r"^\s*"
+                r"(?:\d+\s*\*?\s*\[\s*)?"
+                r"(?P<number>"
+                + escaped_numeric
+                + r")"
+                  r"\s*"
+                  r"(?P<suffix>"
+                + escaped_suffix
+                + r")"
+                  r"\s*\.\s*"
+                  r"(?P<heading>.*)$"
+        )
+
+        match = re.match(
+            normal_pattern,
+            line,
+            re.IGNORECASE,
+        )
+
+        if match:
+            return (
+                match.group("heading").strip(),
+                bool(
+                    re.search(
+                        r"\[",
+                        line,
+                    )
+                ),
+            )
+
+        # ==============================================================
+        # 2. Canonical hyphen omitted in the physical PDF
+        #
+        # Inventory:
+        #
+        #   243-I
+        #
+        # PDF body:
+        #
+        #   243I.
+        #
+        # Same applies to forms such as:
+        #
+        #   243-O -> 243O
+        #   371-I -> 371I
+        #
+        # We permit this ONLY when the canonical suffix begins with '-'.
+        # ==============================================================
+        if suffix.startswith("-"):
+            suffix_without_hyphen = suffix[1:]
+
+            escaped_suffix_without_hyphen = re.escape(
+                suffix_without_hyphen
+            )
+
+            hyphen_omitted_pattern = (
+                    r"^\s*"
+                    r"(?:\d+\s*\*?\s*\[\s*)?"
+                    r"(?P<number>"
+                    + escaped_numeric
+                    + r")"
+                      r"\s*"
+                      r"(?P<suffix>"
+                    + escaped_suffix_without_hyphen
+                    + r")"
+                      r"\s*\.\s*"
+                      r"(?P<heading>.*)$"
+            )
+
+            match = re.match(
+                hyphen_omitted_pattern,
+                line,
+                re.IGNORECASE,
+            )
+
+            if match:
+                return (
+                    match.group("heading").strip(),
+                    bool(
+                        re.search(
+                            r"\[",
+                            line,
+                        )
+                    ),
+                )
+
+        # ==============================================================
+        # 3. Fused-prefix representation
+        #
+        # Examples:
+        #
+        #   731D.      -> Article 31D
+        #   132A.      -> Article 32A
+        #   4268A.     -> Article 268A
+        #   3359A.     -> Article 359A
+        #
+        # The canonical Article itself must still be present.
+        # ==============================================================
+        fused_pattern = (
+                r"^\s*"
+                r"(?P<prefix>\d*)"
+                r"(?P<number>"
+                + escaped_numeric
+                + r")"
+                  r"(?P<suffix>"
+                + escaped_suffix
+                + r")"
+                  r"\s*\.\s*"
+                  r"(?P<heading>.*)$"
+        )
+
+        match = re.match(
+            fused_pattern,
+            line,
+            re.IGNORECASE,
+        )
+
+        if match:
+            prefix = match.group("prefix")
+
+            if prefix:
+                return (
+                    match.group("heading").strip(),
+                    False,
+                )
+
+        # ==============================================================
+        # 4. Fused-prefix representation with omitted canonical hyphen
+        #
+        # Example:
+        #
+        #   132I. -> Article 32-I
+        #
+        # This is kept separate from the ordinary fused-prefix rule so
+        # that the canonical identifier remains authoritative.
+        # ==============================================================
+        if suffix.startswith("-"):
+            suffix_without_hyphen = suffix[1:]
+
+            escaped_suffix_without_hyphen = re.escape(
+                suffix_without_hyphen
+            )
+
+            fused_hyphen_omitted_pattern = (
+                    r"^\s*"
+                    r"(?P<prefix>\d+)"
+                    r"(?P<number>"
+                    + escaped_numeric
+                    + r")"
+                      r"(?P<suffix>"
+                    + escaped_suffix_without_hyphen
+                    + r")"
+                      r"\s*\.\s*"
+                      r"(?P<heading>.*)$"
+            )
+
+            match = re.match(
+                fused_hyphen_omitted_pattern,
+                line,
+                re.IGNORECASE,
+            )
+
+            if match:
+                return (
+                    match.group("heading").strip(),
+                    False,
+                )
+
+        # ==============================================================
+        # 5. Space inserted between numeric part and suffix
+        #
+        # Examples:
+        #
+        #   21 A.
+        #   330 A.
+        #
+        # ==============================================================
+        if suffix:
+            spaced_pattern = (
+                    r"^\s*"
+                    r"(?:\d+\s*\*?\s*\[\s*)?"
+                    r"(?P<number>"
+                    + escaped_numeric
+                    + r")"
+                      r"\s+"
+                      r"(?P<suffix>"
+                    + escaped_suffix
+                    + r")"
+                      r"\s*\.\s*"
+                      r"(?P<heading>.*)$"
+            )
+
+            match = re.match(
+                spaced_pattern,
+                line,
+                re.IGNORECASE,
+            )
+
+            if match:
+                return (
+                    match.group("heading").strip(),
+                    bool(
+                        re.search(
+                            r"\[",
+                            line,
+                        )
+                    ),
+                )
+            # --------------------------------------------------------------
+            # PDF representation where a canonical hyphenated suffix is
+            # rendered as a space-separated alphanumeric token.
+            #
+            # Example:
+            #
+            #   Canonical inventory: 243Z-I
+            #   PDF body:            243 ZI.
+            #
+            # This is a representation issue in the Constitution PDF,
+            # not a different Article identifier.
+            # --------------------------------------------------------------
+
+            if expected.endswith("-I"):
+                base = expected[:-2]
+
+                spaced_hyphen_pattern = (
+                        r"^\s*"
+                        r"(?:\d+\s*\*?\s*\[\s*)?"
+                        + re.escape(base[:-1])
+                        + r"\s+"
+                        + re.escape(base[-1] + "I")
+                        + r"\s*\.\s*"
+                          r"(?P<heading>.*)$"
+                )
+
+                match = re.match(
+                    spaced_hyphen_pattern,
+                    line,
+                    re.IGNORECASE,
+                )
+
+                if match:
+                    return (
+                        match.group("heading").strip(),
+                        bool(re.search(r"\[", line)),
+                    )
+            # --------------------------------------------------------------
+            # Hyphen-omitted PDF representation.
+            #
+            # Some Constitution article identifiers contain a hyphen in
+            # the canonical inventory but the PDF body omits it.
+            #
+            # Examples:
+            #
+            #   Canonical: 243Z-O
+            #   PDF:       243ZO.
+            #
+            #   Canonical: 243-I
+            #   PDF may be: 243I.
+            #
+            # This normalization is attempted only after all exact
+            # representations have failed.
+            # --------------------------------------------------------------
+
+            if "-" in expected:
+                compact_expected = expected.replace("-", "")
+
+                compact_numeric, compact_suffix = cls._split_article_id(
+                    compact_expected
+                )
+
+                compact_pattern = (
+                        r"^\s*"
+                        r"(?:\d+\s*\*?\s*\[\s*)?"
+                        r"(?P<number>"
+                        + re.escape(compact_numeric)
+                        + r")"
+                          r"(?P<suffix>"
+                        + re.escape(compact_suffix)
+                        + r")"
+                          r"\s*\.\s*"
+                          r"(?P<heading>.*)$"
+                )
+
+                match = re.match(
+                    compact_pattern,
+                    line,
+                    re.IGNORECASE,
+                )
+
+                if match:
+                    return (
+                        match.group("heading").strip(),
+                        bool(re.search(r"\[", line)),
+                    )
+            # --------------------------------------------------------------
+            # Constitution PDF artifact handling for Article 370.
+            #
+            # Actual extracted source line:
+            #
+            #     \uf02a\uf02a1[370. Temporary provisions ...
+            #
+            # The leading \uf02a characters are PDF font/glyph artifacts.
+            # --------------------------------------------------------------
+
+            # --------------------------------------------------------------
+            # Constitution PDF-specific handling for Article 371.
+            #
+            # Actual PDF representation:
+            #
+            #     1[371. Special provision with respect to the States of
+            #
+            # The leading "1[" is a PDF footnote/reference artifact.
+            # --------------------------------------------------------------
+
+            if expected_article == "371":
+                cleaned_line = line.strip()
+
+                # The Constitution PDF represents Article 371 as:
+                #     1[371. Special provision with respect to the States of
+                #
+                # Treat the "1[" prefix as a PDF footnote artifact and
+                # recognize the canonical Article as 371.
+                if cleaned_line.startswith("1[371."):
+                    heading = cleaned_line[len("1[371."):].strip()
+
+                    return (
+                        heading,
+                        True,
+                    )
+
+        return None
+
+    @classmethod
+    def _match_expected_constitution_article_number(
+        cls,
+        line: str,
+        expected_article: str,
+    ) -> bool | None:
+        """
+        Match an expected Article number when the heading appears on the
+        following line.
+
+        Examples:
+
+            330.
+            [330A.
+            2[21A.
+            731D.
+
+        Returns None when the line does not represent the expected
+        Article number.
+        """
+
+        expected = expected_article.upper()
+
+        numeric_part, suffix = cls._split_article_id(
+            expected
+        )
+
+        escaped_numeric = re.escape(
+            numeric_part
+        )
+
+        escaped_suffix = re.escape(
+            suffix
+        )
+
+        pattern = (
+            r"^\s*"
+            r"(?:\d+\s*\[\s*)?"
+            r""
+            r""
+            + escaped_numeric
+            + r""
+            + (
+                r"\s*" + escaped_suffix
+                if suffix
+                else ""
+            )
+            + r""
+            r"\s*\.\s*$"
+        )
+
+        if re.match(
+            pattern,
+            line,
+            re.IGNORECASE,
+        ):
+            return bool(
+                re.search(
+                    r"\[",
+                    line,
+                )
+            )
+
+        # Fused prefix form.
+        fused_pattern = (
+            r"^\s*"
+            r"\d+"
+            r""
+            + escaped_numeric
+            + r""
+            + escaped_suffix
+            + r""
+            r"\s*\.\s*$"
+        )
+
+        if re.match(
+                fused_pattern,
+                line,
+                re.IGNORECASE,
+        ):
+            return True
+
+        # --------------------------------------------------------------
+        # Constitution PDF-specific handling for Article 371.
+        #
+        # In the extracted PDF text, after APPENDIX III begins, there is
+        # a standalone "371" line before the Appendix III declaration.
+        #
+        # We only accept this when Article 371 is the article currently
+        # expected. Do NOT make standalone numbers generally valid.
+        # --------------------------------------------------------------
+        if (
+                expected_article == "371"
+                and line.strip() == "371"
+        ):
+            return True
+
+        return None
 
     @staticmethod
-    def _normalize_lines(text: str) -> list[str]:
+    def _split_article_id(
+        article_id: str,
+    ) -> tuple[str, str]:
+        """
+        Split:
+
+            21A   -> ("21", "A")
+            243-I -> ("243", "-I")
+            395   -> ("395", "")
+        """
+
+        match = re.match(
+            r"^(\d+)(.*)$",
+            article_id,
+        )
+
+        if not match:
+            raise ValueError(
+                f"Invalid Article identifier: {article_id}"
+            )
+
+        return (
+            match.group(1),
+            match.group(2),
+        )
+
+    @staticmethod
+    def _advance_missing_omitted_articles(
+        *,
+        units: list[LegalUnit],
+        document: LegalDocument,
+        inventory: ConstitutionInventory,
+        article_order: list[str],
+        next_article_index: int,
+        page_number: int,
+    ) -> int:
+        """
+        Advance only over Articles explicitly marked omitted.
+
+        This is used at structural boundaries such as the transition to
+        the Schedules and at end-of-document.
+
+        It does NOT blindly skip missing Articles during normal body
+        scanning.
+        """
+
+        while (
+            next_article_index
+            < len(article_order)
+        ):
+            article_id = article_order[
+                next_article_index
+            ]
+
+            entry = inventory.articles[
+                article_id
+            ]
+
+            if entry.status != "omitted":
+                break
+
+            units.append(
+                LegalStructureExtractor._build_missing_omitted_article(
+                    document=document,
+                    article=article_id,
+                    entry=entry,
+                    page_number=page_number,
+                )
+            )
+
+            next_article_index += 1
+
+        return next_article_index
+
+    @staticmethod
+    def _flush_current_article(
+        *,
+        units: list[LegalUnit],
+        document: LegalDocument,
+        current_article: str | None,
+        current_article_entry: StructureEntry | None,
+        current_article_text: list[str],
+        current_article_start: int | None,
+        current_article_end: int | None,
+    ) -> None:
+        if current_article is None:
+            return
+
+        units.append(
+            LegalStructureExtractor._build_constitution_article(
+                document=document,
+                article=current_article,
+                entry=current_article_entry,
+                text=current_article_text,
+                page_start=current_article_start,
+                page_end=current_article_end,
+            )
+        )
+
+    # ==================================================================
+    # MATCHING HELPERS
+    # ==================================================================
+
+    @staticmethod
+    def _normalize_lines(
+        text: str,
+    ) -> list[str]:
         return [
             line.strip()
             for line in text.splitlines()
@@ -1079,7 +1821,9 @@ class LegalStructureExtractor:
         ]
 
     @staticmethod
-    def _normalize_title(text: str) -> str:
+    def _normalize_title(
+        text: str,
+    ) -> str:
         text = text.lower()
 
         text = re.sub(
@@ -1088,16 +1832,16 @@ class LegalStructureExtractor:
             text,
         )
 
-        return " ".join(text.split())
+        return " ".join(
+            text.split()
+        )
 
     @classmethod
     def _heading_matches(
-            cls,
-            actual_heading: str,
-            canonical_title: str,
+        cls,
+        actual_heading: str,
+        canonical_title: str,
     ) -> bool:
-
-
         actual = cls._normalize_title(
             actual_heading
         )
@@ -1106,15 +1850,8 @@ class LegalStructureExtractor:
             canonical_title
         )
 
-        if not canonical:
-            return True
-
-        if not actual:
+        if not actual or not canonical:
             return False
-
-        actual_tokens = actual.split()
-        canonical_tokens = canonical.split()
-
 
         if actual.startswith(canonical):
             return True
@@ -1122,6 +1859,11 @@ class LegalStructureExtractor:
         if canonical.startswith(actual):
             return True
 
+        actual_tokens = actual.split()
+        canonical_tokens = canonical.split()
+
+        if not actual_tokens or not canonical_tokens:
+            return False
 
         overlap = min(
             3,
@@ -1129,13 +1871,10 @@ class LegalStructureExtractor:
             len(canonical_tokens),
         )
 
-        if overlap == 0:
-            return False
-
-        actual_prefix = actual_tokens[:overlap]
-        canonical_prefix = canonical_tokens[:overlap]
-
-        if actual_prefix == canonical_prefix:
+        if (
+            actual_tokens[:overlap]
+            == canonical_tokens[:overlap]
+        ):
             return True
 
         actual_set = set(actual_tokens)
@@ -1149,6 +1888,30 @@ class LegalStructureExtractor:
             len(canonical_set),
         )
 
+    @classmethod
+    def _looks_like_constitution_footnote(
+        cls,
+        text: str,
+    ) -> bool:
+        normalized = " ".join(
+            text.strip().upper().split()
+        )
+
+        if not normalized:
+            return False
+
+        for prefix in (
+            cls._CONSTITUTION_FOOTNOTE_PREFIXES
+        ):
+            if normalized.startswith(prefix):
+                return True
+
+        return False
+
+    # ==================================================================
+    # BNS MATCHERS
+    # ==================================================================
+
     @staticmethod
     def _match_bns_chapter(
         line: str,
@@ -1159,7 +1922,11 @@ class LegalStructureExtractor:
             re.IGNORECASE,
         )
 
-        return match.group(1) if match else None
+        return (
+            match.group(1)
+            if match
+            else None
+        )
 
     @staticmethod
     def _match_bns_section(
@@ -1187,6 +1954,10 @@ class LegalStructureExtractor:
             == "STATEMENT OF OBJECTS AND REASONS"
         )
 
+    # ==================================================================
+    # CONSTITUTION PART / CHAPTER
+    # ==================================================================
+
     @staticmethod
     def _match_constitution_part(
         line: str,
@@ -1197,7 +1968,11 @@ class LegalStructureExtractor:
             re.IGNORECASE,
         )
 
-        return match.group(1) if match else None
+        return (
+            match.group(1)
+            if match
+            else None
+        )
 
     @staticmethod
     def _match_constitution_chapter(
@@ -1209,44 +1984,15 @@ class LegalStructureExtractor:
             re.IGNORECASE,
         )
 
-        return match.group(1) if match else None
-
-    @staticmethod
-    def _match_constitution_article(
-            line: str,
-    ) -> tuple[str, str, bool] | None:
-        match = re.match(
-            r"^\s*(?:\d+\s*)?(\[?)\s*"
-            r"(\d+[A-Z]*(?:-[A-Z]+)?)\s*\.\s*(.*)$",
-            line,
-        )
-
-        if not match:
-            return None
-
         return (
-            match.group(2),
-            match.group(3).strip(),
-            bool(match.group(1)),
+            match.group(1)
+            if match
+            else None
         )
 
-    @staticmethod
-    def _match_constitution_article_number(
-            line: str,
-    ) -> tuple[str, bool] | None:
-        match = re.match(
-            r"^\s*(?:\d+\s*)?(\[?)\s*"
-        r"(\d+[A-Z]*(?:-[A-Z]+)?)\s*\.\s*$",
-            line,
-        )
-
-        if not match:
-            return None
-
-        return (
-            match.group(2),
-            bool(match.group(1)),
-        )
+    # ==================================================================
+    # SCHEDULE
+    # ==================================================================
 
     @classmethod
     def _match_schedule_heading(
@@ -1269,12 +2015,17 @@ class LegalStructureExtractor:
             match.group(1).upper()
         ]
 
+    # ==================================================================
+    # APPENDIX
+    # ==================================================================
+
     @staticmethod
     def _match_appendix_heading(
         line: str,
     ) -> str | None:
         match = re.match(
-            r"^APPENDIX\s+([IVXLCDM]+|\d+)\s*$",
+            r"^APPENDIX\s+([IVXLCDM]+|\d+)"
+            r"(?:\s*[.—-].*)?$",
             line,
             re.IGNORECASE,
         )
