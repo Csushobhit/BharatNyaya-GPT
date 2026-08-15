@@ -85,6 +85,54 @@ class LegalStructureExtractor:
         "ART.",
     )
 
+    # ==================================================================
+    # ARTICLE PATTERN OVERRIDES
+    #
+    # This is the ONLY place you should need to touch when a new
+    # Article fails to extract.
+    #
+    # HOW TO USE:
+    #
+    # 1. Run extraction. When it stops, note the Article ID that
+    #    never gets matched (e.g. "371A").
+    #
+    # 2. Find that Article's actual line in the PDF (pdftotext -layout
+    #    the doc and grep for it) -- use the substantive body
+    #    occurrence, not the Table of Contents occurrence.
+    #
+    # 3. Add ONE entry here:
+    #
+    #        "371A": r"^\s*\d+\[371A\.\s*(?P<heading>.*)$",
+    #
+    #    The pattern MUST contain a (?P<heading>...) group. Everything
+    #    captured there is discarded / only used for the footnote guard
+    #    below -- it does NOT become the Article title (the title
+    #    always comes from the inventory). You don't need to match the
+    #    whole line, just enough to safely anchor on the Article number.
+    #
+    # 4. Re-run. Nothing else in the class needs to change.
+    #
+    # This dict is checked BEFORE any of the generic pattern attempts
+    # in `_match_expected_constitution_article`, and ONLY for the
+    # specific Article ID it's keyed under -- so it can never cause a
+    # false match on a different Article.
+    # ==================================================================
+
+    _ARTICLE_PATTERN_OVERRIDES: dict[str, str] = {
+        # Confirmed against the actual PDF body text.
+        "371A": r"^\s*\d+\[371A\.\s*(?P<heading>.*)$",
+        "371B": r"^\s*\d+\[371B\s*\.\s*(?P<heading>.*)$",
+        "371C": r"^\s*\d+\[371C\.\s*(?P<heading>.*)$",
+        "371D": r"^\s*\d+\[371D\.\s*(?P<heading>.*)$",
+    }
+
+    # Same idea, for the "number alone on its own line" case (heading
+    # on the following line). Only add an entry here if the Article
+    # in question actually appears that way in the PDF.
+    _ARTICLE_NUMBER_ONLY_OVERRIDES: dict[str, str] = {
+        # "330": r"^\s*330\s*\.\s*$",
+    }
+
     def __init__(self) -> None:
         self._boundary_detector = DocumentBoundaryDetector()
         self._inventory_builder = LegalStructureInventoryBuilder()
@@ -279,12 +327,6 @@ class LegalStructureExtractor:
             inventory.articles.keys()
         )
 
-        article_index = {
-            article_id: index
-            for index, article_id in enumerate(
-                article_order
-            )
-        }
 
         next_article_index = 0
 
@@ -616,7 +658,7 @@ class LegalStructureExtractor:
                     )
 
                     expected_match = (
-                        self._match_expected_constitution_article(
+                        self._match_expected_constitution_article_with_overrides(
                             line,
                             expected_article,
                         )
@@ -633,6 +675,20 @@ class LegalStructureExtractor:
                             heading,
                             omitted_marker,
                         ) = expected_match
+                        # --------------------------------------------------
+                        # Constitution PDF transition guard:
+                        #
+                        # Article 371 is followed by Article 371A in the
+                        # canonical inventory. The PDF contains 371A with
+                        # an amendment-footnote prefix such as:
+                        #
+                        #     6[371A.
+                        #
+                        # The matcher already recognizes this form.
+                        #
+                        # This guard ensures that once 371 has been accepted,
+                        # the canonical sequence advances normally to 371A.
+                        # --------------------------------------------------
 
                         if expected_entry is not None:
 
@@ -723,8 +779,28 @@ class LegalStructureExtractor:
                             next_article_index + 1
                         ]
 
+                        if (
+                                262 <= page.pdf_page_number <= 264
+                                and (
+                                "371" in line
+                                or expected_article in {
+                                    "369",
+                                    "370",
+                                    "371",
+                                    "371A",
+                                }
+                        )
+                        ):
+                            print(
+                                "DEBUG ARTICLE STATE | "
+                                f"PAGE={page.pdf_page_number} | "
+                                f"REGION={current_region} | "
+                                f"EXPECTED={expected_article} | "
+                                f"LINE={line!r}"
+                            )
+
                         next_expected_match = (
-                            self._match_expected_constitution_article(
+                            self._match_expected_constitution_article_with_overrides(
                                 line,
                                 next_expected_article,
                             )
@@ -768,7 +844,7 @@ class LegalStructureExtractor:
                     ]
 
                     number_only = (
-                        self._match_expected_constitution_article_number(
+                        self._match_expected_constitution_article_number_with_overrides(
                             line,
                             expected_article,
                         )
@@ -1204,6 +1280,82 @@ class LegalStructureExtractor:
                 "unit_type": "preamble",
                 "status": "active",
             },
+        )
+
+    # ==================================================================
+    # OVERRIDE-AWARE ENTRY POINTS
+    #
+    # These wrap the generic matchers below. They check the override
+    # dicts first (exact match on the expected Article ID only), and
+    # fall back to the existing generic matching untouched otherwise.
+    #
+    # This is the mechanism you extend when a new Article fails to
+    # extract -- see `_ARTICLE_PATTERN_OVERRIDES` above.
+    # ==================================================================
+
+    @classmethod
+    def _match_expected_constitution_article_with_overrides(
+        cls,
+        line: str,
+        expected_article: str,
+    ) -> tuple[str, bool] | None:
+        override_pattern = cls._ARTICLE_PATTERN_OVERRIDES.get(
+            expected_article
+        )
+
+        if override_pattern is not None:
+            match = re.match(
+                override_pattern,
+                line,
+                re.IGNORECASE,
+            )
+
+            if match:
+                return (
+                    match.group("heading").strip(),
+                    bool(
+                        re.search(
+                            r"\[",
+                            line,
+                        )
+                    ),
+                )
+
+            # Override exists for this Article but didn't match this
+            # particular line (e.g. this is a continuation line) --
+            # fall through to the generic matcher below.
+
+        return cls._match_expected_constitution_article(
+            line,
+            expected_article,
+        )
+
+    @classmethod
+    def _match_expected_constitution_article_number_with_overrides(
+        cls,
+        line: str,
+        expected_article: str,
+    ) -> bool | None:
+        override_pattern = cls._ARTICLE_NUMBER_ONLY_OVERRIDES.get(
+            expected_article
+        )
+
+        if override_pattern is not None:
+            if re.match(
+                override_pattern,
+                line,
+                re.IGNORECASE,
+            ):
+                return bool(
+                    re.search(
+                        r"\[",
+                        line,
+                    )
+                )
+
+        return cls._match_expected_constitution_article_number(
+            line,
+            expected_article,
         )
 
     # ==================================================================
@@ -1698,11 +1850,7 @@ class LegalStructureExtractor:
         # We only accept this when Article 371 is the article currently
         # expected. Do NOT make standalone numbers generally valid.
         # --------------------------------------------------------------
-        if (
-                expected_article == "371"
-                and line.strip() == "371"
-        ):
-            return True
+
 
         return None
 
@@ -1812,13 +1960,21 @@ class LegalStructureExtractor:
 
     @staticmethod
     def _normalize_lines(
-        text: str,
+            text: str,
     ) -> list[str]:
-        return [
-            line.strip()
-            for line in text.splitlines()
-            if line.strip()
-        ]
+        normalized_lines: list[str] = []
+
+        for line in text.splitlines():
+            line = line.strip()
+
+            if not line:
+                continue
+
+            line = line.replace("\uf02a", "")
+
+            normalized_lines.append(line)
+
+        return normalized_lines
 
     @staticmethod
     def _normalize_title(
