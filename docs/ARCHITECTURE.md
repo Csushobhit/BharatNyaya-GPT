@@ -1,4 +1,4 @@
-'''mermaid
+```mermaid
 flowchart TD
 
     CLIENT["CLIENT"]
@@ -68,4 +68,4 @@ flowchart TD
     %% =========================
 
     RESPONSE --> FASTAPI
-'''
+```
